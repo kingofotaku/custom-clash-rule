@@ -198,13 +198,13 @@ def parse_clash_yaml_with_dns(content):
     try:
         config = yaml.safe_load(content)
     except Exception:
-        return servers, dns_specs
+        return servers, dns_specs, policy_specs
     if not isinstance(config, dict):
-        return servers, dns_specs
+        return servers, dns_specs, policy_specs
 
     dns_conf = config.get('dns') or {}
     if not isinstance(dns_conf, dict):
-        return servers, dns_specs
+        return servers, dns_specs, policy_specs
 
     psn = dns_conf.get('proxy-server-nameserver')
     if isinstance(psn, list) and psn:
