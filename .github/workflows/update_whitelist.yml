@@ -71,15 +71,18 @@ jobs:
           print(f"bootstrap node: {b.hostname}:{b.port}")
           PYEOF
           /tmp/m -d /tmp/boot -f /tmp/boot/c.yaml > /tmp/boot/log.txt 2>&1 &
+          READY=0
           for i in $(seq 1 20); do
             sleep 1
-            if curl -s --max-time 5 -x http://127.0.0.1:17899 https://api.ipify.org >/dev/null 2>&1; then
-              echo "bootstrap proxy ready, egress=$(curl -s --max-time 8 -x http://127.0.0.1:17899 https://api.ipify.org)"
+            IP=$(curl -s --max-time 5 -x http://127.0.0.1:17899 https://api.ipify.org 2>/dev/null || true)
+            if [ -n "$IP" ]; then
+              echo "bootstrap proxy ready, egress=$IP"
               echo "PROXY_READY=1" >> "$GITHUB_ENV"
+              READY=1
               break
             fi
           done
-          if [ -z "$PROXY_READY" ]; then
+          if [ "$READY" = "0" ]; then
             echo "::warning::bootstrap proxy failed, falling back to direct fetch"
             tail -20 /tmp/boot/log.txt
           fi
