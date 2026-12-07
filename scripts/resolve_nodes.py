@@ -212,12 +212,21 @@ def parse_clash_yaml_with_dns(content):
     elif isinstance(psn, str) and psn.strip():
         dns_specs = [psn]
 
-    policy = dns_conf.get('nameserver-policy') or {}
-    if isinstance(policy, dict):
+    # 节点域名专用策略：优先 proxy-server-nameserver-policy（mihomo 只认这个键），
+    # 老机场可能只写 nameserver-policy，一并兼容。
+    for key in ('proxy-server-nameserver-policy', 'nameserver-policy'):
+        policy = dns_conf.get(key) or {}
+        if not isinstance(policy, dict):
+            continue
         for domain, value in policy.items():
             if not isinstance(value, list):
                 value = [value]
-            policy_specs[str(domain).lower()] = list(value)
+            # 键可以是逗号并列的多个域名，mihomo 会拆开
+            for sub in str(domain).split(','):
+                sub = sub.strip().lower()
+                if not sub or sub.startswith('geosite:') or sub.startswith('rule-set:'):
+                    continue
+                policy_specs.setdefault(sub, []).extend(str(v) for v in value)
     return servers, dns_specs, policy_specs
 
 def parse_node_uris(content):
@@ -333,8 +342,31 @@ def process_subscription(url):
     return servers, dns_specs, policy_specs
 
 
+def match_policy(policy_specs, domain):
+    """按 mihomo 的域名通配语义匹配策略键：精确 > +.suffix > *.suffix"""
+    domain = domain.lower().rstrip('.')
+    if domain in policy_specs:
+        return policy_specs[domain]
+    best = None
+    best_len = -1
+    for key, spec in policy_specs.items():
+        for prefix in ('+.', '*.', '.'):
+            if key.startswith(prefix):
+                suffix = key[len(prefix):].rstrip('.')
+                if domain == suffix or domain.endswith('.' + suffix):
+                    if len(suffix) > best_len:
+                        best, best_len = spec, len(suffix)
+                break
+    return best
+
+
 def resolve_all(subscriptions):
-    """按各机场自己的 DNS 策略解析；没有策略的域名走通用解析"""
+    """按各机场自己的 DNS 策略解析；没有策略的域名走通用解析
+
+    机场下发的 proxy-server-nameserver 可能是该机场私有的 DoH 节点，
+    只在它明确属于自己（有 policy 命中）或机场没给 policy 时才用，
+    否则会把 A 家的私有 DoH 套到 B 家的域名上。
+    """
     domain_specs = {}
     for servers, dns_specs, policy_specs in subscriptions:
         for server in servers:
@@ -343,9 +375,14 @@ def resolve_all(subscriptions):
                 continue          # IP 字面量无需解析
             except ValueError:
                 pass
-            specs = policy_specs.get(server.lower()) or dns_specs
-            if specs:
-                domain_specs.setdefault(server, set()).update(str(s) for s in specs)
+            matched = match_policy(policy_specs, server)
+            if matched:
+                specs = matched
+            elif not policy_specs and dns_specs:
+                specs = dns_specs          # 该机场没写 policy，用它的 psn
+            else:
+                continue                   # 有 policy 但没命中 -> 走通用解析
+            domain_specs.setdefault(server, set()).update(str(s) for s in specs)
 
     all_ips = set()
     with ThreadPoolExecutor(max_workers=20) as executor:
@@ -364,32 +401,43 @@ def resolve_all(subscriptions):
 
 
 def main():
-    urls = []
+    # 每家机场可给多个主备链接，用分号分隔：AIRPORT1="url1;url2"
+    airports = []
     for i in range(1, 10):
-        url = os.environ.get(f'AIRPORT{i}', '').strip()
-        if url:
-            urls.append(url)
+        raw = os.environ.get(f'AIRPORT{i}', '').strip()
+        if not raw:
+            continue
+        candidates = [u.strip() for u in raw.split(';') if u.strip()]
+        if candidates:
+            airports.append(candidates)
 
-    if not urls:
+    if not airports:
         print("No AIRPORT1-AIRPORT9 found in environment variables.")
         return
 
     subscriptions = []
     failed = 0
-    for url in urls:
-        servers, dns_specs, policy_specs = process_subscription(url)
+    for candidates in airports:
+        servers, dns_specs, policy_specs = set(), [], {}
+        for url in candidates:
+            servers, dns_specs, policy_specs = process_subscription(url)
+            if servers:
+                if len(candidates) > 1:
+                    print(f"Using endpoint {candidates.index(url) + 1}/{len(candidates)} for this airport.")
+                break
+            print("Endpoint unavailable, trying next one...")
         if not servers:
             failed += 1
         subscriptions.append((servers, dns_specs, policy_specs))
 
     # 全部失败：不覆盖白名单，直接失败（保留上一版，避免写出空列表）
-    if failed == len(urls):
-        print(f"All {failed} subscriptions failed or empty, aborting without updating the whitelist.")
+    if failed == len(airports):
+        print(f"All {failed} airports failed or empty, aborting without updating the whitelist.")
         sys.exit(1)
 
     # 部分失败：继续更新，并沿用上一版里该家机场的条目，避免白名单出现空洞
     if failed:
-        print(f"WARNING: {failed}/{len(urls)} subscriptions unavailable; "
+        print(f"WARNING: {failed}/{len(airports)} airports unavailable; "
               f"keeping previous entries for them and updating the rest.")
 
     all_servers = set().union(*[s for s, _, _ in subscriptions])

@@ -32,6 +32,8 @@ jobs:
 
       - name: Run Node Resolver
         env:
+          # 每家机场可给多个主备链接，用分号分隔；脚本依次尝试直到有一个成功。
+          # 例：AIRPORT1="https://a/sub;https://b/sub;http://c/sub"
           AIRPORT1: ${{ secrets.AIRPORT1 }}
           AIRPORT2: ${{ secrets.AIRPORT2 }}
           AIRPORT3: ${{ secrets.AIRPORT3 }}
