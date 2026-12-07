@@ -382,10 +382,15 @@ def main():
             failed += 1
         subscriptions.append((servers, dns_specs, policy_specs))
 
-    if failed:
-        # 任一订阅失败或为空则不更新白名单（保留上一版），并让 CI 失败以便察觉
-        print(f"{failed}/{len(urls)} subscriptions failed or empty, aborting without updating the whitelist.")
+    # 全部失败：不覆盖白名单，直接失败（保留上一版，避免写出空列表）
+    if failed == len(urls):
+        print(f"All {failed} subscriptions failed or empty, aborting without updating the whitelist.")
         sys.exit(1)
+
+    # 部分失败：继续更新，并沿用上一版里该家机场的条目，避免白名单出现空洞
+    if failed:
+        print(f"WARNING: {failed}/{len(urls)} subscriptions unavailable; "
+              f"keeping previous entries for them and updating the rest.")
 
     all_servers = set().union(*[s for s, _, _ in subscriptions])
     print(f"Total unique servers extracted: {len(all_servers)}")
@@ -418,6 +423,18 @@ def main():
             ipaddress.ip_address(server)
         except ValueError:
             masked_items.add(f"DOMAIN,{server}")
+
+    if failed:
+        # 沿用上一版白名单里属于「拿不到那家」的条目：只补当前结果里缺失的，
+        # 成功机场的条目以本次解析为准（避免旧数据无限累积）。
+        try:
+            with open(output_file, 'r', encoding='utf-8') as f:
+                for line in f:
+                    line = line.strip()
+                    if line.startswith('- '):
+                        masked_items.add(line[2:])
+        except FileNotFoundError:
+            pass
 
     # 按照规则排序输出
     sorted_masked = sorted(list(masked_items))
