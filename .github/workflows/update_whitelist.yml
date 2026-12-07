@@ -35,6 +35,9 @@ jobs:
           AIRPORT1: ${{ secrets.AIRPORT1 }}
           AIRPORT2: ${{ secrets.AIRPORT2 }}
           AIRPORT3: ${{ secrets.AIRPORT3 }}
+          # 可选：机场按源 IP 屏蔽机房出口时（GitHub runner 会拿到空响应），
+          # 在仓库 Secrets 里加 PROXY（如 http://user:pass@host:port）即可走代理拉取。
+          PROXY: ${{ secrets.PROXY }}
         run: |
           python scripts/resolve_nodes.py
 

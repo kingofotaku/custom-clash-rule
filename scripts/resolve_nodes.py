@@ -279,12 +279,16 @@ def process_subscription(url):
         'User-Agent': 'clash.meta'
     }
     print(f"Fetching: {url}")
+    # 可选：某些机场按源 IP 屏蔽机房出口（GitHub runner 会拿到 200 + 空响应），
+    # 此时设置 PROXY 环境变量走代理拉取；不设置则直连。
+    proxy = os.environ.get('PROXY', '').strip()
+    proxies = {'http': proxy, 'https': proxy} if proxy else None
     # 抓取失败时重试（含首次共 4 次），退避 5/10/15 秒，吸收瞬时网络抖动
     attempts = 4
     content = None
     for attempt in range(1, attempts + 1):
         try:
-            resp = requests.get(url, headers=headers, timeout=30)
+            resp = requests.get(url, headers=headers, timeout=30, proxies=proxies)
             resp.raise_for_status()
             resp.encoding = 'utf-8'
             content = resp.text
@@ -296,6 +300,11 @@ def process_subscription(url):
 
     if content is None:
         print(f"Giving up on {url} after {attempts} attempts.")
+        return servers, dns_specs, policy_specs
+
+    if not content.strip():
+        print(f"Subscription returned an empty body (likely IP-blocked). "
+              f"Set PROXY env/secret to fetch it through a proxy.")
         return servers, dns_specs, policy_specs
 
     # 尝试作为 YAML 解析
