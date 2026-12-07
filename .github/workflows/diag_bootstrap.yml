@@ -1,0 +1,56 @@
+name: diag-bootstrap
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: download mihomo
+        run: |
+          set -e
+          V=$(curl -s https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | grep -o '"tag_name": *"[^"]*"' | head -1 | cut -d'"' -f4)
+          echo "using $V"
+          curl -sL -o m.gz "https://github.com/MetaCubeX/mihomo/releases/download/$V/mihomo-linux-amd64-compatible-$V.gz"
+          gunzip -f m.gz && chmod +x m && ./m -v
+      - name: bootstrap via node
+        env:
+          BOOT: ${{ secrets.BOOTSTRAP }}
+          SUB: ${{ secrets.FP_URL }}
+        run: |
+          mkdir -p w
+          cat > w/c.yaml <<EOF
+          mixed-port: 17899
+          mode: rule
+          log-level: info
+          proxies:
+            - name: boot
+              type: trojan
+              server: $(echo "$BOOT" | sed -E 's#trojan://[^@]*@([^:]*):([0-9]*).*#\1#')
+              port: $(echo "$BOOT" | sed -E 's#trojan://[^@]*@([^:]*):([0-9]*).*#\2#')
+              password: $(echo "$BOOT" | sed -E 's#trojan://([^@]*)@.*#\1#')
+              sni: $(echo "$BOOT" | sed -E 's#.*sni=([^&]*).*#\1#')
+              skip-cert-verify: true
+              udp: true
+          proxy-groups:
+            - {name: OUT, type: select, proxies: [boot]}
+          rules: [MATCH,OUT]
+          dns:
+            enable: true
+            ipv6: false
+            listen: 127.0.0.1:15499
+            proxy-server-nameserver: [223.5.5.5, 119.29.29.29]
+            nameserver: [223.5.5.5]
+          EOF
+          ./m -d w -f w/c.yaml > w/log.txt 2>&1 &
+          sleep 8
+          echo "--- egress ---"
+          curl -s --max-time 25 -x http://127.0.0.1:17899 https://api.ipify.org || echo "EGRESS FAIL"
+          echo ""
+          echo "--- subscription via node ---"
+          curl -s --max-time 30 -x http://127.0.0.1:17899 -A "clash.meta/1.10.0" -w "\nHTTP=%{http_code} SIZE=%{size_download}\n" "$SUB" -o w/sub.yaml
+          echo "sub bytes: $(wc -c < w/sub.yaml)"
+          head -c 100 w/sub.yaml
+          echo ""
+          echo "--- mihomo log ---"
+          tail -5 w/log.txt
