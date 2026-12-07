@@ -1,0 +1,54 @@
+name: diag-egress
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests pyyaml curl_cffi
+      - name: egress ip
+        run: |
+          python3 -c "import requests;print('RUNNER_IP',requests.get('https://api.ipify.org',timeout=15).text)"
+      - name: bypass attempts (no token in URL)
+        run: |
+          python3 - <<'PYEOF'
+          import requests, urllib.parse
+          # 不带任何参数，仅测"这个出口能不能拿到非空响应"
+          TARGET = "https://sub1.sntp.me/baseStr"
+          PLAIN  = "http://172.237.7.55/baseStr"
+          def probe(tag, url, **kw):
+              try:
+                  r = requests.get(url, timeout=20, **kw)
+                  print(f"RES {tag:26} status={r.status_code} len={len(r.text or '')} head={(r.text or '')[:40]!r}")
+              except Exception as e:
+                  print(f"RES {tag:26} FAILED {type(e).__name__} {str(e)[:70]}")
+          probe("direct_https", TARGET)
+          probe("direct_plain_http", PLAIN)
+          for ua in ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                     "Mihomo/1.19.0", "ClashforWindows/0.20.39"):
+              probe("ua_" + ua.split("/")[0][:12], TARGET, headers={"User-Agent": ua})
+          # TLS 指纹伪装
+          try:
+              from curl_cffi import requests as cr
+              for imp in ("chrome", "safari", "firefox"):
+                  try:
+                      r = cr.get(TARGET, impersonate=imp, timeout=20)
+                      print(f"RES tls_{imp:22} status={r.status_code} len={len(r.text or '')}")
+                  except Exception as e:
+                      print(f"RES tls_{imp:22} FAILED {type(e).__name__}")
+          except Exception as e:
+              print("curl_cffi missing", e)
+          # 公共反代（第三方出口 IP）
+          enc = urllib.parse.quote(TARGET, safe="")
+          for name, u in (
+              ("allorigins", f"https://api.allorigins.win/raw?url={enc}"),
+              ("corsproxy_io", f"https://corsproxy.io/?{enc}"),
+              ("isomorphic_cf", f"https://cors.isomorphic-git.org/{TARGET}"),
+              ("codetabs", f"https://api.codetabs.com/v1/proxy?quest={enc}"),
+          ):
+              probe("relay_" + name, u)
+          PYEOF
