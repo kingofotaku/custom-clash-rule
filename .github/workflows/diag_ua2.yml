@@ -1,0 +1,38 @@
+name: diag-ua-exact
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests pyyaml
+      - name: exact mihomo UA
+        env:
+          SUB: ${{ secrets.FP_URL }}
+        run: |
+          python3 - <<'PYEOF'
+          import os, requests
+          u = os.environ["SUB"]
+          def p(tag, **kw):
+              try:
+                  r = requests.get(u, timeout=25, **kw)
+                  print(f"RES {tag:26} status={r.status_code} len={len(r.text or '')}")
+              except Exception as e:
+                  print(f"RES {tag:26} FAIL {type(e).__name__}")
+          # 精确复刻 mihomo 默认 UA
+          for ver in ("1.10.0", "1.19.0", "alpha"):
+              p(f"clash.meta/{ver}", headers={"User-Agent": f"clash.meta/{ver}"})
+          # 你本机内核版本的 UA
+          p("clash.meta (no ver)", headers={"User-Agent": "clash.meta"})
+          # 带 Accept-Encoding 等完整头
+          p("full_headers", headers={
+              "User-Agent": "clash.meta/1.10.0",
+              "Accept": "*/*",
+              "Accept-Encoding": "gzip",
+          })
+          p("bare_default", )
+          PYEOF
