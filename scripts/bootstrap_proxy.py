@@ -142,7 +142,8 @@ def main():
                 return 0
         except Exception:
             continue
-    print('::warning::bootstrap proxy did not come up')
+    print('::warning::bootstrap proxy did not come up '
+          '(cached nodes likely stale after a subscription reset)')
     print(open(os.path.join(WORK, 'log.txt')).read()[-800:])
     return 1
 

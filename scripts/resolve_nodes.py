@@ -324,6 +324,9 @@ def process_subscription(url):
     # 此时设置 PROXY 环境变量走代理拉取；不设置则直连。
     proxy = os.environ.get('PROXY', '').strip()
     proxies = {'http': proxy, 'https': proxy} if proxy else None
+    if proxy and not _proxy_alive(proxy):
+        print(f'Proxy {proxy} not listening; falling back to direct connection.')
+        proxies = None
     # 抓取失败时重试（含首次共 4 次），退避 5/10/15 秒，吸收瞬时网络抖动
     attempts = 4
     content = None
@@ -478,6 +481,21 @@ def pick_bootstrap_nodes(content, limit=3):
 
 BOOT_CACHE = 'bootstrap_nodes.enc'
 BOOT_CACHE_PLAIN = 'bootstrap_nodes.yaml'
+
+
+
+def _proxy_alive(proxy):
+    """探一下本地代理端口是否真的在监听。
+
+    bootstrap 节点失效（机场重置订阅会换密码）时代理根本起不来，
+    这时若还硬走 PROXY，三家机场会全部连接失败——明明本机能直连。
+    """
+    try:
+        parts = urlsplit(proxy)
+        with socket.create_connection((parts.hostname, parts.port or 80), timeout=3):
+            return True
+    except Exception:
+        return False
 
 
 def _fernet():
