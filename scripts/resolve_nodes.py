@@ -9,6 +9,9 @@ import base64
 import urllib.parse
 import ipaddress
 import re
+import dns.message
+import dns.edns
+import dns.rdatatype
 import dns.resolver
 from concurrent.futures import ThreadPoolExecutor
 
@@ -25,6 +28,69 @@ def is_valid_ip(ip_str):
         return True
     except ValueError:
         return False
+
+def doh_resolve(domain, url, ecs=None):
+    """通过 DoH (POST wire-format) 解析域名，可选携带 ECS 客户端子网"""
+    ips = set()
+    for rtype in ('A', 'AAAA'):
+        try:
+            query = dns.message.make_query(domain, rtype)
+            if ecs:
+                query.use_edns(0, payload=1232, options=[dns.edns.ECSOption(ecs, 24)])
+            resp = requests.post(url, data=query.to_wire(),
+                                 headers={'Content-Type': 'application/dns-message'}, timeout=10)
+            resp.raise_for_status()
+            for rrset in dns.message.from_wire(resp.content).answer:
+                for rdata in rrset:
+                    if rdata.rdtype in (dns.rdatatype.A, dns.rdatatype.AAAA):
+                        ip = rdata.address
+                        if is_valid_ip(ip):
+                            ips.add(ip)
+        except Exception:
+            pass
+    return ips
+
+def udp_resolve(domain, nameserver):
+    """通过指定 UDP DNS 解析域名"""
+    ips = set()
+    resolver = dns.resolver.Resolver(configure=False)
+    resolver.nameservers = [nameserver]
+    resolver.timeout = 3
+    resolver.lifetime = 6
+    for rtype in ('A', 'AAAA'):
+        try:
+            for rdata in resolver.resolve(domain, rtype):
+                ip = rdata.to_text()
+                if is_valid_ip(ip):
+                    ips.add(ip)
+        except Exception:
+            pass
+    return ips
+
+def parse_dns_server(spec):
+    """把 Clash 的 nameserver 条目解析为 ('doh', url, ecs) 或 ('udp', ip)"""
+    spec = str(spec).strip()
+    url, _, frag = spec.partition('#')
+    ecs = None
+    for part in frag.split('&'):
+        if part.startswith('ecs='):
+            ecs = part.split('=', 1)[1]
+    if url.startswith(('http://', 'https://')):
+        return ('doh', url, ecs)
+    if '://' in url:
+        return ('udp', url.split('://', 1)[1].split(':')[0], None)
+    return ('udp', url.split(':')[0], None)
+
+def get_ips_by_dns_spec(domain, dns_specs):
+    """按指定 DNS 服务器列表解析域名（对应各机场 proxy-server-nameserver 策略）"""
+    ips = set()
+    for spec in dns_specs:
+        kind, target, ecs = parse_dns_server(spec)
+        if kind == 'doh':
+            ips |= doh_resolve(domain, target, ecs)
+        else:
+            ips |= udp_resolve(domain, target)
+    return ips
 
 def get_ips_from_domain(domain):
     """解析域名获取 IP 列表 (结合 socket 原生解析与 dnspython 公共 DNS 解析，最大化提取 IP，支持 v4/v6)"""
@@ -120,6 +186,40 @@ def parse_clash_yaml(content):
         print(f"YAML parsing error: {e}")
     return servers
 
+def parse_clash_yaml_with_dns(content):
+    """解析订阅 YAML，返回 (servers, dns_specs)
+
+    dns_specs 为机场配置里 proxy-server-nameserver 与 nameserver-policy 的值，
+    按机场自己的解析策略解析节点域名，避免落到慢速 CDN 边缘。
+    """
+    servers = parse_clash_yaml(content)
+    dns_specs = []
+    policy_specs = {}
+    try:
+        config = yaml.safe_load(content)
+    except Exception:
+        return servers, dns_specs
+    if not isinstance(config, dict):
+        return servers, dns_specs
+
+    dns_conf = config.get('dns') or {}
+    if not isinstance(dns_conf, dict):
+        return servers, dns_specs
+
+    psn = dns_conf.get('proxy-server-nameserver')
+    if isinstance(psn, list) and psn:
+        dns_specs = list(psn)
+    elif isinstance(psn, str) and psn.strip():
+        dns_specs = [psn]
+
+    policy = dns_conf.get('nameserver-policy') or {}
+    if isinstance(policy, dict):
+        for domain, value in policy.items():
+            if not isinstance(value, list):
+                value = [value]
+            policy_specs[str(domain).lower()] = list(value)
+    return servers, dns_specs, policy_specs
+
 def parse_node_uris(content):
     """从 base64 解码后的分享链接中提取 server (支持 ss / vmess / trojan / vless / hysteria2 / tuic)"""
     servers = set()
@@ -165,8 +265,15 @@ def decode_base64_text(content):
     return None
 
 def process_subscription(url):
-    """处理单个订阅链接"""
+    """处理单个订阅链接，返回 (servers, dns_specs, policy_specs)
+
+    dns_specs / policy_specs 取自机场下发的 Clash 配置里的
+    proxy-server-nameserver 与 nameserver-policy：节点域名必须用机场自己的
+    DNS 解析，否则会拿到其他区域的 CDN 边缘 IP（慢速线路）。
+    """
     servers = set()
+    dns_specs = []
+    policy_specs = {}
     headers = {
         # 伪装成 Clash Meta 客户端，触发机场下发完整节点配置
         'User-Agent': 'clash.meta'
@@ -189,10 +296,10 @@ def process_subscription(url):
 
     if content is None:
         print(f"Giving up on {url} after {attempts} attempts.")
-        return servers
+        return servers, dns_specs, policy_specs
 
     # 尝试作为 YAML 解析
-    parsed_servers = parse_clash_yaml(content)
+    parsed_servers, dns_specs, policy_specs = parse_clash_yaml_with_dns(content)
     if parsed_servers:
         print(f"Parsed {len(parsed_servers)} unique server domains as YAML.")
         servers.update(parsed_servers)
@@ -203,14 +310,49 @@ def process_subscription(url):
         if decoded is None:
             print(f"Not Base64 either. First 100 chars of response: {content[:100]}")
         else:
-            parsed_servers = parse_clash_yaml(decoded) or parse_node_uris(decoded)
+            parsed_servers, dns_specs, policy_specs = parse_clash_yaml_with_dns(decoded)
+            if not parsed_servers:
+                parsed_servers = parse_node_uris(decoded)
             if parsed_servers:
                 print(f"Parsed {len(parsed_servers)} unique servers from Base64 content.")
                 servers.update(parsed_servers)
             else:
                 print("Base64 decoded, but no servers found inside.")
 
-    return servers
+    if dns_specs:
+        print(f"Using airport DNS policy for {len(servers)} domains: {len(dns_specs)} nameserver(s)")
+    return servers, dns_specs, policy_specs
+
+
+def resolve_all(subscriptions):
+    """按各机场自己的 DNS 策略解析；没有策略的域名走通用解析"""
+    domain_specs = {}
+    for servers, dns_specs, policy_specs in subscriptions:
+        for server in servers:
+            try:
+                ipaddress.ip_address(server)
+                continue          # IP 字面量无需解析
+            except ValueError:
+                pass
+            specs = policy_specs.get(server.lower()) or dns_specs
+            if specs:
+                domain_specs.setdefault(server, set()).update(str(s) for s in specs)
+
+    all_ips = set()
+    with ThreadPoolExecutor(max_workers=20) as executor:
+        futures = {}
+        for domain in domain_specs:
+            futures[executor.submit(get_ips_by_dns_spec, domain, sorted(domain_specs[domain]))] = domain
+        fallback = [d for d in set().union(*[s for s, _, _ in subscriptions]) if d not in domain_specs]
+        for domain in fallback:
+            futures[executor.submit(get_ips_from_domain, domain)] = domain
+        for fut, domain in futures.items():
+            try:
+                all_ips.update(fut.result())
+            except Exception as e:
+                print(f"resolve failed for {domain}: {e}")
+    return all_ips
+
 
 def main():
     urls = []
@@ -222,34 +364,29 @@ def main():
     if not urls:
         print("No AIRPORT1-AIRPORT9 found in environment variables.")
         return
-    
-    all_servers = set()
+
+    subscriptions = []
     failed = 0
     for url in urls:
-        servers = process_subscription(url)
+        servers, dns_specs, policy_specs = process_subscription(url)
         if not servers:
             failed += 1
-        all_servers.update(servers)
+        subscriptions.append((servers, dns_specs, policy_specs))
 
     if failed:
         # 任一订阅失败或为空则不更新白名单（保留上一版），并让 CI 失败以便察觉
         print(f"{failed}/{len(urls)} subscriptions failed or empty, aborting without updating the whitelist.")
         sys.exit(1)
-    
+
+    all_servers = set().union(*[s for s, _, _ in subscriptions])
     print(f"Total unique servers extracted: {len(all_servers)}")
-    
-    all_ips = set()
-    # 使用线程池并发解析 DNS
-    with ThreadPoolExecutor(max_workers=20) as executor:
-        results = executor.map(get_ips_from_domain, all_servers)
-        for ips in results:
-            all_ips.update(ips)
-            
+
+    all_ips = resolve_all(subscriptions)
     print(f"Total unique IPs resolved: {len(all_ips)}")
-    
+
     # 写入 Rule-Provider 文件
     output_file = 'custom_routes.yaml'
-    
+
     masked_items = set()
     for item in all_ips:
         if item.startswith("DOMAIN:"):
@@ -265,7 +402,7 @@ def main():
                     masked_items.add(f"IP-CIDR,{net}")
             except Exception:
                 pass
-                
+
     # 原始域名也加入白名单 (部分代理工具直接把域名交给路由器，此时没有 IP 可匹配)
     for server in all_servers:
         try:
@@ -275,12 +412,12 @@ def main():
 
     # 按照规则排序输出
     sorted_masked = sorted(list(masked_items))
-    
+
     with open(output_file, 'w', encoding='utf-8') as f:
         f.write("payload:\n")
         for item in sorted_masked:
             f.write(f"  - {item}\n")
-                
+
     print(f"Successfully wrote {len(sorted_masked)} rules to {output_file}")
 
 if __name__ == '__main__':
