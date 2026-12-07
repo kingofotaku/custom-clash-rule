@@ -1,0 +1,44 @@
+name: diag-ipv6
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests
+      - name: ipv6 egress
+        env:
+          SUB: ${{ secrets.AIRPORT_STATIC }}
+        run: |
+          python3 - <<'PYEOF'
+          import os, socket, requests
+          u = os.environ["SUB"]
+          def p(tag, **kw):
+              try:
+                  r = requests.get(u, timeout=20, **kw)
+                  print(f"RES {tag:20} status={r.status_code} len={len(r.text or '')}")
+              except Exception as e:
+                  print(f"RES {tag:20} FAIL {type(e).__name__} {str(e)[:60]}")
+          p("default")
+          # 强制 IPv6 出口
+          try:
+              import urllib3.util.connection as uc
+              orig = uc.allowed_gai_family
+              uc.allowed_gai_family = lambda: socket.AF_INET6
+              p("force_ipv6")
+              uc.allowed_gai_family = orig
+          except Exception as e:
+              print("ipv6 setup fail", e)
+          # 直接看 host 有哪些地址族
+          try:
+              infos = socket.getaddrinfo("sub1.sntp.me", 443, type=socket.SOCK_STREAM)
+              fams = {("v6" if i[0]==socket.AF_INET6 else "v4") for i in infos}
+              addrs = sorted({i[4][0] for i in infos})
+              print("DNS_FAMS", fams, "n=", len(addrs), addrs[:3])
+          except Exception as e:
+              print("dns fail", e)
+          PYEOF
