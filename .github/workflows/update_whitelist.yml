@@ -30,62 +30,18 @@ jobs:
         run: |
           pip install -r scripts/requirements.txt
 
-      - name: Bootstrap Proxy (via airport node)
-        # 部分机场对 GitHub 机房 IP 返回 HTTP 200 + 空 body。这里先用一个固定节点
-        # （BOOTSTRAP secret，格式 trojan://pass@server:port?sni=...#name）当出口，
-        # 让下面的订阅拉取走它。节点是自己机场的，所以"节点拉自家订阅"不构成循环：
-        # 节点信息是静态写死的，且解析节点域名用的是本地 DNS。
-        if: ${{ env.SKIP_BOOTSTRAP != '1' }}
+      - name: Bootstrap Proxy
+        continue-on-error: true
+        # 机场普遍对 GitHub 机房 IP 返回 200 + 空 body，必须换个出口拉订阅。
+        # 出口节点来自上一轮成功拉到的订阅（scripts/bootstrap_proxy.py 读取
+        # bootstrap_nodes.enc），所以除非所有节点同时换地址，否则能一直循环下去。
+        # 首次运行没有缓存时回退到 BOOTSTRAP secret 里的种子节点。
+        # 节点密码用 BOOTSTRAP_KEY 派生的密钥加密，公开仓库里只有密文。
         env:
           BOOTSTRAP: ${{ secrets.BOOTSTRAP }}
-        run: |
-          if [ -z "$BOOTSTRAP" ]; then
-            echo "No BOOTSTRAP secret, falling back to direct fetch."
-            exit 0
-          fi
-          V=$(curl -s https://api.github.com/repos/MetaCubeX/mihomo/releases/latest \
-              | grep -o '"tag_name": *"[^"]*"' | head -1 | cut -d'"' -f4)
-          curl -sL -o /tmp/m.gz \
-            "https://github.com/MetaCubeX/mihomo/releases/download/$V/mihomo-linux-amd64-compatible-$V.gz"
-          gunzip -f /tmp/m.gz && chmod +x /tmp/m
-          mkdir -p /tmp/boot
-          python3 - "$BOOTSTRAP" <<'PYEOF'
-          import sys, yaml, urllib.parse as up
-          b = up.urlparse(sys.argv[1]); q = up.parse_qs(b.query)
-          cfg = {
-            "mixed-port": 17899, "mode": "rule", "log-level": "warning",
-            "proxies": [{
-              "name": "boot", "type": "trojan",
-              "server": b.hostname, "port": b.port,
-              "password": up.unquote(b.username or ""),
-              "sni": q.get("sni", [""])[0],
-              "skip-cert-verify": True, "udp": True,
-            }],
-            "proxy-groups": [{"name": "OUT", "type": "select", "proxies": ["boot"]}],
-            "rules": ["MATCH,OUT"],
-            "dns": {"enable": True, "ipv6": False, "listen": "127.0.0.1:15499",
-                    "proxy-server-nameserver": ["223.5.5.5", "119.29.29.29"],
-                    "nameserver": ["223.5.5.5"]},
-          }
-          yaml.safe_dump(cfg, open("/tmp/boot/c.yaml", "w"), allow_unicode=True, sort_keys=False)
-          print(f"bootstrap node: {b.hostname}:{b.port}")
-          PYEOF
-          /tmp/m -d /tmp/boot -f /tmp/boot/c.yaml > /tmp/boot/log.txt 2>&1 &
-          READY=0
-          for i in $(seq 1 20); do
-            sleep 1
-            IP=$(curl -s --max-time 5 -x http://127.0.0.1:17899 https://api.ipify.org 2>/dev/null || true)
-            if [ -n "$IP" ]; then
-              echo "bootstrap proxy ready, egress=$IP"
-              echo "PROXY_READY=1" >> "$GITHUB_ENV"
-              READY=1
-              break
-            fi
-          done
-          if [ "$READY" = "0" ]; then
-            echo "::warning::bootstrap proxy failed, falling back to direct fetch"
-            tail -20 /tmp/boot/log.txt
-          fi
+          BOOTSTRAP_KEY: ${{ secrets.BOOTSTRAP_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python scripts/bootstrap_proxy.py
 
       - name: Run Node Resolver
         env:
@@ -94,8 +50,8 @@ jobs:
           AIRPORT1: ${{ secrets.AIRPORT1 }}
           AIRPORT2: ${{ secrets.AIRPORT2 }}
           AIRPORT3: ${{ secrets.AIRPORT3 }}
-          # 拉订阅走 bootstrap 节点（上面已就绪），失败则直连。
-          PROXY: ${{ env.PROXY_READY == '1' && 'http://127.0.0.1:17899' || secrets.PROXY }}
+          # 拉订阅走上面拉起的 bootstrap 代理（本地回环，无需额外 secret）。
+          PROXY: http://127.0.0.1:17899
         run: |
           python scripts/resolve_nodes.py
 
@@ -104,6 +60,7 @@ jobs:
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
           git add custom_routes.yaml
+          git add -f bootstrap_nodes.enc
           if ! git diff --staged --quiet; then
             git commit -m "Scheduled Updates"
             git fetch origin master

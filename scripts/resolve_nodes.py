@@ -1,4 +1,7 @@
 import os
+import hashlib
+import re
+from urllib.parse import urlsplit
 import sys
 import time
 import json
@@ -273,6 +276,35 @@ def decode_base64_text(content):
             continue
     return None
 
+LAST_CONTENT = {}
+
+
+
+def redact(url):
+    """抹掉 URL 里的凭据参数，日志/异常里只留主机名和路径。
+
+    公开仓库的 Actions 日志任何人都能看，订阅 token 绝不能出现在里面。
+    异常信息（requests 的 Error 字符串）本身会带上完整 URL，所以凡是
+    把 url 或异常往外打的地方都必须过这个函数。
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ''
+        if parts.port:
+            host = f"{host}:{parts.port}"
+        path = parts.path or '/'
+        return f"{parts.scheme}://{host}{path}?<redacted>"
+    except Exception:
+        return '<unparseable-url>'
+
+
+_URL_RE = re.compile(r'''https?://[^\s"'<>]+''')
+
+
+def redact_text(text):
+    """把任意文本里出现的 http(s) 链接统一脱敏（用于异常消息）。"""
+    return _URL_RE.sub(lambda m: redact(m.group(0)), str(text))
+
 def process_subscription(url):
     """处理单个订阅链接，返回 (servers, dns_specs, policy_specs)
 
@@ -287,7 +319,7 @@ def process_subscription(url):
         # 伪装成 Clash Meta 客户端，触发机场下发完整节点配置
         'User-Agent': 'clash.meta'
     }
-    print(f"Fetching: {url}")
+    print(f"Fetching: {redact(url)}")
     # 可选：某些机场按源 IP 屏蔽机房出口（GitHub runner 会拿到 200 + 空响应），
     # 此时设置 PROXY 环境变量走代理拉取；不设置则直连。
     proxy = os.environ.get('PROXY', '').strip()
@@ -303,12 +335,12 @@ def process_subscription(url):
             content = resp.text
             break
         except Exception as e:
-            print(f"Fetch attempt {attempt}/{attempts} failed for {url}: {e}")
+            print(f"Fetch attempt {attempt}/{attempts} failed for {redact(url)}: {redact_text(e)}")
             if attempt < attempts:
                 time.sleep(attempt * 5)
 
     if content is None:
-        print(f"Giving up on {url} after {attempts} attempts.")
+        print(f"Giving up on {redact(url)} after {attempts} attempts.")
         return servers, dns_specs, policy_specs
 
     if not content.strip():
@@ -339,6 +371,7 @@ def process_subscription(url):
 
     if dns_specs:
         print(f"Using airport DNS policy for {len(servers)} domains: {len(dns_specs)} nameserver(s)")
+    LAST_CONTENT[url] = content
     return servers, dns_specs, policy_specs
 
 
@@ -399,6 +432,92 @@ def resolve_all(subscriptions):
                 print(f"resolve failed for {domain}: {e}")
     return all_ips
 
+
+BOOTSTRAP_TYPES = ('trojan', 'vmess', 'vless', 'ss', 'hysteria2', 'hy2', 'tuic', 'ssr')
+
+
+def pick_bootstrap_nodes(content, limit=3):
+    """从订阅 YAML 里挑几个节点当下一轮的跳板。
+
+    只保留能直接拿来做固定出口的字段（server/port/密码/SNI），
+    按"延迟最低优先"排不了序，就取前几个不同类型的，保证换地址时还有备选。
+    """
+    try:
+        config = yaml.safe_load(content)
+    except Exception:
+        return []
+    if not isinstance(config, dict):
+        return []
+    nodes = []
+    seen = set()
+    for proxy in (config.get('proxies') or []):
+        if not isinstance(proxy, dict):
+            continue
+        ptype = str(proxy.get('type', '')).lower()
+        if ptype not in BOOTSTRAP_TYPES:
+            continue
+        server = proxy.get('server')
+        port = proxy.get('port')
+        if not server or not port:
+            continue
+        # 尽量挑域名节点（IP 节点换地址后更容易整体失效，但仍作备选）
+        key = (server, port)
+        if key in seen:
+            continue
+        seen.add(key)
+        node = {k: v for k, v in proxy.items()
+                if k in ('name', 'type', 'server', 'port', 'password', 'uuid',
+                         'cipher', 'sni', 'network', 'tls', 'skip-cert-verify',
+                         'servername', 'ws-opts', 'grpc-opts', 'alterId')}
+        nodes.append(node)
+        if len(nodes) >= limit:
+            break
+    return nodes
+
+
+
+BOOT_CACHE = 'bootstrap_nodes.enc'
+BOOT_CACHE_PLAIN = 'bootstrap_nodes.yaml'
+
+
+def _fernet():
+    """用 BOOTSTRAP_KEY secret 派生 Fernet 密钥；没配就当没有缓存。"""
+    secret = os.environ.get('BOOTSTRAP_KEY', '').strip()
+    if not secret:
+        return None
+    try:
+        from cryptography.fernet import Fernet
+    except ImportError:
+        print("cryptography not installed; bootstrap cache disabled.")
+        return None
+    digest = hashlib.sha256(secret.encode('utf-8')).digest()
+    return Fernet(base64.urlsafe_b64encode(digest))
+
+
+def save_bootstrap_cache(nodes):
+    """把跳板节点加密后写盘。公开仓库里只出现密文，密码不外泄。"""
+    fer = _fernet()
+    if fer is None or not nodes:
+        return
+    plain = yaml.safe_dump({'proxies': nodes}, allow_unicode=True, sort_keys=False).encode('utf-8')
+    with open(BOOT_CACHE, 'wb') as f:
+        f.write(fer.encrypt(plain))
+    print(f"Cached {len(nodes)} bootstrap node(s) (encrypted) to {BOOT_CACHE}")
+
+
+def load_bootstrap_cache():
+    """读回上一轮缓存的跳板节点；没有/解不开都返回空。"""
+    fer = _fernet()
+    if fer is None or not os.path.exists(BOOT_CACHE):
+        return []
+    try:
+        plain = fer.decrypt(open(BOOT_CACHE, 'rb').read())
+        data = yaml.safe_load(plain.decode('utf-8'))
+        nodes = data.get('proxies') if isinstance(data, dict) else None
+        return nodes or []
+    except Exception as e:
+        print(f"bootstrap cache unreadable: {type(e).__name__}")
+        return []
 
 def main():
     # 每家机场可给多个主备链接，用分号分隔：AIRPORT1="url1;url2"
@@ -493,6 +612,19 @@ def main():
             f.write(f"  - {item}\n")
 
     print(f"Successfully wrote {len(sorted_masked)} rules to {output_file}")
+
+    # 存下一轮可用的跳板节点：下一轮 CI 用它们当出口拉订阅。
+    # 有这些节点，就不再依赖任何一个手写的固定节点。
+    nodes = []
+    seen = set()
+    for content in LAST_CONTENT.values():
+        for node in pick_bootstrap_nodes(content):
+            key = (node['type'], node['server'], node['port'])
+            if key in seen:
+                continue
+            seen.add(key)
+            nodes.append(node)
+    save_bootstrap_cache(nodes)
 
 if __name__ == '__main__':
     main()
