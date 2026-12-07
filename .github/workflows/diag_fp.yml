@@ -1,0 +1,28 @@
+name: diag-fp
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: probe fastpeak from runner
+        env:
+          A1: ${{ secrets.AIRPORT1 }}
+        run: |
+          python3 - <<'PYEOF'
+          import os, requests, socket, json
+          u = os.environ["A1"]
+          print("target host:", u.split("/")[2])
+          try:
+              print("dns:", socket.getaddrinfo(u.split("/")[2], 443)[0][4])
+          except Exception as e:
+              print("dns fail", e)
+          for ua in ("clash.meta", "mihomo/1.19.0", "curl/8.5.0"):
+              try:
+                  r = requests.get(u, headers={"User-Agent": ua}, timeout=30)
+                  body = r.text or ""
+                  print(f"{ua:16} status={r.status_code} len={len(body)} ctype={r.headers.get('content-type')} srv={r.headers.get('server')} head={body[:60]!r}")
+              except Exception as e:
+                  print(f"{ua:16} FAILED {type(e).__name__}: {str(e)[:120]}")
+          PYEOF
