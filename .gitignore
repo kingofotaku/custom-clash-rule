@@ -1,2 +1,4 @@
 __pycache__/
 *.pyc
+# 明文跳板节点，绝不入库（密文版是 bootstrap_nodes.enc）
+bootstrap_nodes.yaml
