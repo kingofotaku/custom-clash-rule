@@ -84,6 +84,17 @@ def parse_dns_server(spec):
         return ('udp', url.split('://', 1)[1].split(':')[0], None)
     return ('udp', url.split(':')[0], None)
 
+def dns_spec_host(spec):
+    """从 DNS 条目里取出服务器主机名（DoH 取 URL host，UDP/tls 取 IP）"""
+    kind, target, _ = parse_dns_server(spec)
+    if kind == 'doh':
+        try:
+            return urlsplit(target).hostname or ''
+        except Exception:
+            return ''
+    return target
+
+
 def get_ips_by_dns_spec(domain, dns_specs):
     """按指定 DNS 服务器列表解析域名（对应各机场 proxy-server-nameserver 策略）"""
     ips = set()
@@ -433,6 +444,28 @@ def resolve_all(subscriptions):
                 all_ips.update(fut.result())
             except Exception as e:
                 print(f"resolve failed for {domain}: {e}")
+
+    # DNS 服务器自身的地址也要进白名单：节点域名靠它们解析，
+    # 若它们被判为需要代理，就会形成 代理->查DNS->代理 的循环。
+    used_specs = set()
+    for specs in domain_specs.values():
+        used_specs.update(specs)
+    for _, dns_specs, policy_specs in subscriptions:
+        used_specs.update(str(s) for s in dns_specs)
+        for specs in policy_specs.values():
+            used_specs.update(str(s) for s in specs)
+    dns_hosts = set()
+    for spec in used_specs:
+        host = dns_spec_host(spec)
+        if not host:
+            continue
+        try:
+            ipaddress.ip_address(host)
+            dns_hosts.add(host)          # 已经是 IP，直接收
+        except ValueError:
+            dns_hosts |= get_ips_from_domain(host)   # DoH 用域名，解析出 IP
+    all_ips |= {h for h in dns_hosts if not h.startswith('DOMAIN:')}
+    print(f"Added {len(dns_hosts)} DNS server address(es) to the whitelist")
     return all_ips
 
 
