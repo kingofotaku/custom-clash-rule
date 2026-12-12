@@ -11,7 +11,7 @@ import requests
 import base64
 import urllib.parse
 import ipaddress
-import re
+from pathlib import Path
 import dns.message
 import dns.edns
 import dns.rdatatype
@@ -464,9 +464,9 @@ def resolve_all(subscriptions):
             dns_hosts.add(host)          # 已经是 IP，直接收
         except ValueError:
             dns_hosts |= get_ips_from_domain(host)   # DoH 用域名，解析出 IP
-    all_ips |= {h for h in dns_hosts if not h.startswith('DOMAIN:')}
-    print(f"Added {len(dns_hosts)} DNS server address(es) to the whitelist")
-    return all_ips
+    dns_ips = {h for h in dns_hosts if not h.startswith('DOMAIN:')}
+    print(f"Added {len(dns_ips)} DNS server address(es) to the whitelist")
+    return all_ips, dns_ips
 
 
 BOOTSTRAP_TYPES = ('trojan', 'vmess', 'vless', 'ss', 'hysteria2', 'hy2', 'tuic', 'ssr')
@@ -570,6 +570,78 @@ def load_bootstrap_cache():
         print(f"bootstrap cache unreadable: {type(e).__name__}")
         return []
 
+HISTORY_SECONDS = 14 * 86400
+SEEN_MARKER = '# node-last-seen: '
+
+
+def route_for_ip(address):
+    ip = ipaddress.ip_address(address)
+    prefix = 24 if ip.version == 4 else 64
+    kind = 'IP-CIDR' if ip.version == 4 else 'IP-CIDR6'
+    return f'{kind},{ipaddress.ip_network((ip, prefix), strict=False)}'
+
+
+def valid_domain(domain):
+    """Validate Unicode hostnames with IDNA while preserving their original spelling."""
+    if not isinstance(domain, str) or not domain or any(c in domain for c in ',\r\n'):
+        return False
+    try:
+        ascii_domain = domain.encode('idna').decode('ascii')
+    except UnicodeError:
+        return False
+    return bool(re.fullmatch(r'[a-zA-Z0-9_.-]+', ascii_domain))
+
+
+def write_routes(output, servers, node_ips, dns_ips, failed, now):
+    # 保持规则行不变：路由器用 awk 直接读取第二列，不接受行尾注释。
+    try:
+        previous = output.read_text(encoding='utf-8')
+    except FileNotFoundError:
+        previous = ''
+    payload, marker, metadata = previous.partition(SEEN_MARKER)
+    dates = json.loads(metadata) if marker else {}
+    if not isinstance(dates, dict):
+        raise ValueError('Invalid node history')
+    dns = {route_for_ip(ip) for ip in dns_ips}
+    seen = {}
+    domains = set()
+    for host in servers:
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            domains.add(host)
+
+    for rule in (yaml.safe_load(payload) or {}).get('payload') or []:
+        if failed and rule.startswith('DOMAIN,'):
+            domains.add(rule.split(',', 1)[1])
+        if not rule.startswith(('IP-CIDR,', 'IP-CIDR6,')):
+            continue
+        cidr = rule.split(',', 1)[1]
+        try:
+            network = ipaddress.ip_network(cidr)
+        except ValueError:
+            continue
+        if not network.is_global or network.is_multicast or rule != route_for_ip(network.network_address):
+            continue
+        # 仅首次迁移旧版清单。之后绝不因读到旧规则或 DNS 服务器地址而续期。
+        last = dates.get(cidr) if marker or rule in dns else now
+        if type(last) is int and 0 <= now - last < HISTORY_SECONDS:
+            seen[rule] = last
+
+    for ip in node_ips:
+        if not ip.startswith('DOMAIN:'):
+            seen[route_for_ip(ip)] = now
+    rules = dns | set(seen) | {f'DOMAIN,{d}' for d in domains if valid_domain(d)}
+    dates = {rule.split(',', 1)[1]: last for rule, last in seen.items()}
+    with output.open('w', encoding='utf-8') as f:
+        f.write('payload:\n' if rules else 'payload: []\n')
+        for rule in sorted(rules):
+            f.write(f'  - {rule}\n')
+        f.write(SEEN_MARKER + json.dumps(dates, sort_keys=True) + '\n')
+    print(f'Retained {sum(t < now for t in seen.values())} historical node networks')
+    print(f'Successfully wrote {len(rules)} rules to {output}')
+
+
 def main():
     # 每家机场可给多个主备链接，用分号分隔：AIRPORT1="url1;url2"
     airports = []
@@ -605,64 +677,15 @@ def main():
         print(f"All {failed} airports failed or empty, aborting without updating the whitelist.")
         sys.exit(1)
 
-    # 部分失败：继续更新，并沿用上一版里该家机场的条目，避免白名单出现空洞
     if failed:
         print(f"WARNING: {failed}/{len(airports)} airports unavailable; "
-              f"keeping previous entries for them and updating the rest.")
+              "keeping previous domains and unexpired node networks.")
 
     all_servers = set().union(*[s for s, _, _ in subscriptions])
     print(f"Total unique servers extracted: {len(all_servers)}")
-
-    all_ips = resolve_all(subscriptions)
-    print(f"Total unique IPs resolved: {len(all_ips)}")
-
-    # 写入 Rule-Provider 文件
-    output_file = 'custom_routes.yaml'
-
-    masked_items = set()
-    for item in all_ips:
-        if item.startswith("DOMAIN:"):
-            masked_items.add(f"DOMAIN,{item.split(':', 1)[1]}")
-        else:
-            try:
-                # 模糊化 IP (IPv4 -> /24, IPv6 -> /64) 以保护隐私
-                if ':' in item:
-                    net = ipaddress.IPv6Interface(f"{item}/64").network.with_prefixlen
-                    masked_items.add(f"IP-CIDR6,{net}")
-                else:
-                    net = ipaddress.IPv4Interface(f"{item}/24").network.with_prefixlen
-                    masked_items.add(f"IP-CIDR,{net}")
-            except Exception:
-                pass
-
-    # 原始域名也加入白名单 (部分代理工具直接把域名交给路由器，此时没有 IP 可匹配)
-    for server in all_servers:
-        try:
-            ipaddress.ip_address(server)
-        except ValueError:
-            masked_items.add(f"DOMAIN,{server}")
-
-    if failed:
-        # 沿用上一版白名单里属于「拿不到那家」的条目：只补当前结果里缺失的，
-        # 成功机场的条目以本次解析为准（避免旧数据无限累积）。
-        try:
-            with open(output_file, 'r', encoding='utf-8') as f:
-                for line in f:
-                    line = line.strip()
-                    if line.startswith('- '):
-                        masked_items.add(line[2:])
-        except FileNotFoundError:
-            pass
-
-    # 按照规则排序输出
-    sorted_masked = sorted(list(masked_items))
-
-    with open(output_file, 'w', encoding='utf-8') as f:
-        f.write("payload:\n")
-        for item in sorted_masked:
-            f.write(f"  - {item}\n")
-
-    print(f"Successfully wrote {len(sorted_masked)} rules to {output_file}")
+    node_ips, dns_ips = resolve_all(subscriptions)
+    print(f"Total unique IPs resolved: {len(node_ips | dns_ips)}")
+    write_routes(Path('custom_routes.yaml'), all_servers, node_ips, dns_ips, failed, int(time.time()))
 
     # 存下一轮可用的跳板节点：下一轮 CI 用它们当出口拉订阅。
     # 有这些节点，就不再依赖任何一个手写的固定节点。
